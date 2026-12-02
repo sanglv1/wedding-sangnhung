@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto'
+import { clientIp } from './open-device'
 
 /**
  * Upstash Redis qua REST API - sổ lưu bút, xác nhận tham dự, khách mời, và nội dung thiệp khi sửa trên /admin.
@@ -60,9 +61,7 @@ export function hashValues(raw: unknown): string[] {
 
 export const notConfigured = () => Response.json({ error: 'Chưa kết nối Upstash Redis' }, { status: 503 })
 
-export function clientIp(request: Request) {
-  return request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown'
-}
+export { clientIp }
 
 /** Trả về false khi IP này đã thực hiện quá số lần cho phép trong khoảng thời gian giới hạn */
 export async function allowAttempt(key: string, limit: { max: number; windowSeconds: number }) {

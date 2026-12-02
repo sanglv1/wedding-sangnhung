@@ -1,11 +1,12 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { Check, Copy, Download, ExternalLink, FileUp, MessageCircle, RefreshCw, Send, Trash2, UserPlus } from 'lucide-react'
+import { Check, Copy, Download, ExternalLink, FileUp, MessageCircle, Pencil, RefreshCw, Send, Trash2, UserPlus } from 'lucide-react'
 import { FAMILY_ADDRESSES, WEDDING } from '@/lib/constants'
 import { guestKey, guestLink, type GuestSide } from '@/lib/guest'
 import { parseGuestImport, type GuestDraft } from '@/lib/guest-import'
-import { addGuests, deleteGuest, fetchGuests, setGuestSent, setGuestSide, type GuestRecord } from '@/lib/guests'
+import { addGuests, deleteGuest, fetchGuests, setGuestSent, setGuestSide, updateGuestContact, type GuestOpens, type GuestOpenVisit, type GuestRecord } from '@/lib/guests'
+import { openPlace, screenLabel } from '@/lib/open-device'
 import { fetchRsvps, type RsvpEntry } from '@/lib/rsvp'
 import { foldVi, haystack, matchRank, matchesQuery, parseQuery, type SearchHaystack } from '@/lib/search-text'
 import { isPhoneDevice, smsHref } from '@/lib/share-invite'
@@ -126,6 +127,59 @@ function sideLabel(side: GuestSide | undefined) {
   return 'chưa chọn nhà'
 }
 
+function openVisits(opens?: GuestOpens) {
+  return opens?.visits?.filter((visit) => visit && typeof visit.at === 'string') ?? []
+}
+
+function latestVisit(opens?: GuestOpens) {
+  const visits = openVisits(opens)
+  return visits[visits.length - 1]
+}
+
+function visitDevice(visit: GuestOpenVisit) {
+  return [visit.device, visit.os, visit.browser].filter((part) => part && part !== 'Không rõ').join(' · ') || 'Không rõ thiết bị'
+}
+
+function visitMeta(visit: GuestOpenVisit) {
+  const place = openPlace(visit.tz)
+  return [
+    visit.ip && visit.ip !== 'unknown' ? `IP ${visit.ip}` : '',
+    visit.lang,
+    place ? `múi giờ ${place}` : '',
+    screenLabel(visit.screen),
+  ].filter(Boolean).join(' · ')
+}
+
+function OpenLog({ opens }: { opens: GuestOpens }) {
+  const [expanded, setExpanded] = useState(false)
+  const visits = [...openVisits(opens)].reverse()
+  const hidden = Math.max(0, visits.length - 3)
+  const visible = expanded ? visits : visits.slice(0, 3)
+  return (
+    <div className="mb-3 space-y-1.5 text-xs text-w-muted">
+      <p>
+        Mở lần đầu {dateFormatter.format(new Date(opens.first))}
+        {opens.count > 1 && ` · lần cuối ${dateFormatter.format(new Date(opens.last))}`}
+      </p>
+      {visible.map((visit, index) => (
+        <p key={`${visit.at}-${index}`}>
+          {dateFormatter.format(new Date(visit.at))} · {visitDevice(visit)}
+          {visitMeta(visit) && <span className="block">{visitMeta(visit)}</span>}
+        </p>
+      ))}
+      {visits.length === 0 && <p>Lần mở trước khi cập nhật chưa lưu thông tin thiết bị.</p>}
+      {opens.count > visits.length && visits.length > 0 && (
+        <p>Chỉ lưu chi tiết {visits.length} lần gần nhất.</p>
+      )}
+      {hidden > 0 && (
+        <button type="button" onClick={() => setExpanded((value) => !value)} className="underline underline-offset-2">
+          {expanded ? 'Thu gọn' : `Xem ${hidden} lần mở khác`}
+        </button>
+      )}
+    </div>
+  )
+}
+
 export function GuestsPanel({ password, query }: { password: string; query: string }) {
   const origin = useSyncExternalStore(noopSubscribe, () => window.location.origin, () => '')
   const savedTemplate = useSyncExternalStore(noopSubscribe, readTemplate, () => DEFAULT_TEMPLATE)
@@ -164,6 +218,10 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
   }
   const [copied, setCopied] = useState<string | null>(null)
   const [deletingKey, setDeletingKey] = useState<string | null>(null)
+  const [editingKey, setEditingKey] = useState<string | null>(null)
+  const [draftName, setDraftName] = useState('')
+  const [draftPhone, setDraftPhone] = useState('')
+  const [savingContact, setSavingContact] = useState(false)
   const [pasteHint, setPasteHint] = useState('')
 
   const refresh = useCallback(
@@ -228,6 +286,10 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
         const place = houseBits(g.side)
         const nameKey = guestKey(g.name)
         const rsvp = (nameOwners.get(nameKey) ?? 0) === 1 ? rsvpByGuest.get(nameKey) : undefined
+        const visits = openVisits(g.opens)
+        const deviceText = visits
+          .map((visit) => [visit.device, visit.os, visit.browser, visit.lang, openPlace(visit.tz), visit.ip].filter(Boolean).join(' '))
+          .join(' ')
         return {
           ...g,
           link,
@@ -241,7 +303,10 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
           rsvp,
           duplicate: (duplicateNames.get(`${g.side ?? ''}:${nameKey}`) ?? 0) > 1,
           nameFold: foldVi(g.name),
-          search: haystack([g.name, sideLabel(g.side), rsvp?.name, rsvp?.note].filter(Boolean).join(' '), [g.phone, rsvp?.phone]),
+          search: haystack(
+            [g.name, sideLabel(g.side), rsvp?.name, rsvp?.note, deviceText].filter(Boolean).join(' '),
+            [g.phone, rsvp?.phone],
+          ),
         }
       }),
     [guests, origin, template, rsvpByGuest, nameOwners, duplicateNames],
@@ -326,6 +391,46 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
     }
   }
 
+  const beginEdit = (row: InviteRow) => {
+    setEditingKey(row.key)
+    setDraftName(row.name)
+    setDraftPhone(row.phone ?? '')
+    setError('')
+  }
+
+  const saveContact = async (row: InviteRow) => {
+    const name = draftName.replace(/\s+/g, ' ').trim()
+    if (!name) {
+      setError('Tên khách không được để trống')
+      return
+    }
+    const previous = { name: row.name, phone: row.phone }
+    setSavingContact(true)
+    setError('')
+    setGuests((prev) =>
+      prev.map((g) => (g.key === row.key ? { ...g, name, ...(draftPhone.trim() ? { phone: draftPhone.trim() } : { phone: undefined }) } : g)),
+    )
+    try {
+      const saved = await updateGuestContact(row.key, password, { name, phone: draftPhone })
+      setGuests((prev) =>
+        prev.map((g) => {
+          if (g.key !== row.key) return g
+          const next = { ...g, name: saved.name }
+          if (saved.phone) next.phone = saved.phone
+          else delete next.phone
+          return next
+        }),
+      )
+      setEditingKey(null)
+      setNotice(`Đã cập nhật ${saved.name}.`)
+    } catch (err) {
+      setGuests((prev) => prev.map((g) => (g.key === row.key ? { ...g, name: previous.name, phone: previous.phone } : g)))
+      setError(errorText(err))
+    } finally {
+      setSavingContact(false)
+    }
+  }
+
   const assignSide = async (row: InviteRow, value: string) => {
     const side = value === 'groom' || value === 'bride' ? value : null
     const previous = row.side
@@ -403,19 +508,29 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
 
   const exportCsv = () =>
     downloadCsv(house === 'bride' ? 'khach-co-dau.csv' : house === 'none' ? 'khach-chua-chon.csv' : 'khach-chu-re.csv', [
-      ['Tên', 'Số điện thoại', 'Phía', 'Link mời', 'Đã gửi', 'Đã mở', 'Số lần mở', 'Mở lần cuối', 'Xác nhận', 'Số người'],
-      ...shown.map((r) => [
-        r.name,
-        r.phone ?? '',
-        r.side === 'groom' ? 'Chú rể' : r.side === 'bride' ? 'Cô dâu' : '',
-        r.link,
-        r.sentAt ? 'Có' : 'Chưa',
-        r.opens ? 'Có' : 'Chưa',
-        r.opens?.count ?? 0,
-        r.opens ? dateFormatter.format(new Date(r.opens.last)) : '',
-        r.rsvp ? (r.rsvp.attending ? 'Sẽ đến' : 'Không đến') : 'Chưa',
-        r.rsvp?.attending ? r.rsvp.guests : '',
-      ]),
+      ['Tên', 'Số điện thoại', 'Phía', 'Link mời', 'Đã gửi', 'Đã mở', 'Số lần mở', 'Mở lần cuối', 'Thiết bị', 'Hệ điều hành', 'Trình duyệt', 'IP', 'Ngôn ngữ', 'Múi giờ', 'Màn hình', 'Xác nhận', 'Số người'],
+      ...shown.map((r) => {
+        const visit = latestVisit(r.opens)
+        return [
+          r.name,
+          r.phone ?? '',
+          r.side === 'groom' ? 'Chú rể' : r.side === 'bride' ? 'Cô dâu' : '',
+          r.link,
+          r.sentAt ? 'Có' : 'Chưa',
+          r.opens ? 'Có' : 'Chưa',
+          r.opens?.count ?? 0,
+          r.opens ? dateFormatter.format(new Date(r.opens.last)) : '',
+          visit?.device ?? '',
+          visit?.os ?? '',
+          visit?.browser ?? '',
+          visit?.ip && visit.ip !== 'unknown' ? visit.ip : '',
+          visit?.lang ?? '',
+          visit ? openPlace(visit.tz) : '',
+          visit ? screenLabel(visit.screen) : '',
+          r.rsvp ? (r.rsvp.attending ? 'Sẽ đến' : 'Không đến') : 'Chưa',
+          r.rsvp?.attending ? r.rsvp.guests : '',
+        ]
+      }),
     ])
 
   const openedCount = rows.filter((r) => r.opens).length
@@ -541,7 +656,6 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
               }}
             />
           </div>
-          {notice && <p className="mt-2 text-sm text-green-700">{notice}</p>}
         </div>
         <div>
           <label htmlFor="guest-template" className="block text-sm font-medium text-w-text mb-1.5">
@@ -562,6 +676,8 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
         </div>
       </div>
       )}
+
+      {notice && <p className="mb-4 text-sm text-green-700">{notice}</p>}
 
       {!parsed && nextUnsent && (
         <div className="card-wedding rounded-2xl p-5 sm:p-6 mb-6">
@@ -670,6 +786,62 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
       <ul className="space-y-3">
         {shown.map((r) => (
           <li key={r.key} className="card-wedding rounded-2xl p-4 sm:p-5">
+            {editingKey === r.key ? (
+              <form
+                className="mb-3 space-y-2"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  void saveContact(r)
+                }}
+              >
+                <div>
+                  <label htmlFor={`edit-name-${r.key}`} className="block text-xs font-medium text-w-muted mb-1">
+                    Tên
+                  </label>
+                  <input
+                    id={`edit-name-${r.key}`}
+                    value={draftName}
+                    onChange={(event) => setDraftName(event.target.value)}
+                    required
+                    autoFocus
+                    className="field-wedding py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor={`edit-phone-${r.key}`} className="block text-xs font-medium text-w-muted mb-1">
+                    Số điện thoại
+                  </label>
+                  <input
+                    id={`edit-phone-${r.key}`}
+                    value={draftPhone}
+                    onChange={(event) => setDraftPhone(event.target.value)}
+                    inputMode="tel"
+                    autoComplete="tel"
+                    placeholder="Để trống nếu không có"
+                    className="field-wedding py-2 text-sm"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="submit"
+                    disabled={savingContact || !draftName.trim()}
+                    className="inline-flex items-center gap-1.5 bg-w-btn hover:bg-w-btn-hover text-white font-medium px-4 py-2 rounded-xl transition-colors disabled:opacity-60"
+                  >
+                    <Check className="w-4 h-4" aria-hidden />
+                    {savingContact ? 'Đang lưu...' : 'Lưu'}
+                  </button>
+                  <button type="button" onClick={() => setEditingKey(null)} disabled={savingContact} className={BTN}>
+                    Hủy
+                  </button>
+                </div>
+                {(r.sentAt || r.opens) && (
+                  <p className="text-xs text-w-muted">
+                    Link đã gửi vẫn mở đúng khách này. Lời mời chép lại sau khi lưu sẽ dùng tên mới.
+                  </p>
+                )}
+              </form>
+            ) : (
+            <>
             <div className="flex flex-wrap items-center gap-2 mb-1">
               <p className="font-semibold text-w-strong break-words">
                 <Highlight text={r.name} query={query} />
@@ -696,12 +868,7 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
                 <Highlight text={r.phone} query={query} />
               </p>
             )}
-            {r.opens && (
-              <p className="text-xs text-w-muted mb-1">
-                Mở lần đầu {dateFormatter.format(new Date(r.opens.first))}
-                {r.opens.count > 1 && ` · lần cuối ${dateFormatter.format(new Date(r.opens.last))}`}
-              </p>
-            )}
+            {r.opens && <OpenLog opens={r.opens} />}
             <p className="text-xs text-w-muted break-all mb-3">{r.link}</p>
             <div className="flex flex-wrap gap-2">
               <button type="button" onClick={() => deliver(r)} disabled={sendingKey === r.key} className={BTN}>
@@ -740,6 +907,10 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
                 <ExternalLink className="w-4 h-4" aria-hidden />
                 Mở thử
               </a>
+              <button type="button" onClick={() => beginEdit(r)} className={BTN}>
+                <Pencil className="w-4 h-4" aria-hidden />
+                Sửa
+              </button>
               <button
                 type="button"
                 onClick={() => remove(r)}
@@ -750,6 +921,8 @@ export function GuestsPanel({ password, query }: { password: string; query: stri
                 <Trash2 className="w-4 h-4" aria-hidden />
               </button>
             </div>
+            </>
+            )}
             {pasteHint === r.key && <p className="mt-2 text-sm text-green-700">Đã chép lời mời. Dán vào Zalo bằng Ctrl+V.</p>}
           </li>
         ))}

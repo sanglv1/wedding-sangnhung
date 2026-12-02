@@ -1,5 +1,6 @@
 import { allocateGuestKey, matchGuest, type GuestSide } from './guest'
-import type { GuestOpens, GuestRecord } from './guests'
+import type { GuestOpens, GuestOpenVisit, GuestRecord } from './guests'
+import type { OpenDeviceInfo } from './open-device'
 import { allowAttempt, hashValues, pipeline } from './redis'
 
 const LIST_KEY = 'guests:list'
@@ -7,6 +8,7 @@ const OPENS_KEY = 'guests:opens'
 const MAX_NAME = 60
 const MAX_BATCH = 500
 const OPEN_LIMIT = { max: 30, windowSeconds: 600 }
+const MAX_VISITS = 12
 
 export const allowOpen = (ip: string) => allowAttempt(`guests:open-rate:${ip}`, OPEN_LIMIT)
 
@@ -117,6 +119,20 @@ export function clearGuestSent(key: string) {
   })
 }
 
+/** Đổi tên hoặc số điện thoại, giữ nguyên mã khách để link đã gửi và lần mở thiệp không mất. */
+export async function updateGuestContact(key: string, raw: { name: unknown; phone: unknown }) {
+  const draft = readDraft({ name: raw.name, phone: raw.phone })
+  if (!draft) return { ok: false as const, error: 'Tên khách không được để trống' }
+  const changed = await patchGuest(key, (guest) => {
+    const next = { ...guest, name: draft.name }
+    if (draft.phone) next.phone = draft.phone
+    else delete next.phone
+    return next
+  })
+  if (!changed) return { ok: false as const, error: 'Không tìm thấy khách' }
+  return { ok: true as const, name: draft.name, phone: draft.phone }
+}
+
 export async function deleteGuest(key: string) {
   const [removed] = await pipeline([
     ['HDEL', LIST_KEY, key],
@@ -132,15 +148,31 @@ function recordsFromHash(list: unknown): GuestRecord[] {
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 }
 
+function savedVisits(prev: GuestOpens | null): GuestOpenVisit[] {
+  if (!prev || !Array.isArray(prev.visits)) return []
+  return prev.visits.filter((visit) => Boolean(visit) && typeof visit.at === 'string').slice(-MAX_VISITS)
+}
+
 /** Ghi nhận khách mở thiệp. Có mã trên link thì tính đúng người khi trùng tên. */
-export async function recordOpen(name: string, id?: string | null, side?: GuestSide | null) {
+export async function recordOpen(
+  name: string,
+  id: string | null | undefined,
+  side: GuestSide | null | undefined,
+  device: OpenDeviceInfo,
+) {
   const [list] = await pipeline([['HGETALL', LIST_KEY]])
   const target = matchGuest(recordsFromHash(list), name, id, side)
   if (!target) return false
   const [raw] = await pipeline([['HGET', OPENS_KEY, target.key]])
   const now = new Date().toISOString()
   const prev = typeof raw === 'string' ? parseJson<GuestOpens>(raw) : null
-  const opens: GuestOpens = { first: prev?.first ?? now, last: now, count: (prev?.count ?? 0) + 1 }
+  const visit: GuestOpenVisit = { at: now, ...device }
+  const opens: GuestOpens = {
+    first: prev?.first ?? now,
+    last: now,
+    count: (prev?.count ?? 0) + 1,
+    visits: [...savedVisits(prev), visit].slice(-MAX_VISITS),
+  }
   await pipeline([['HSET', OPENS_KEY, target.key, JSON.stringify(opens)]])
   return true
 }

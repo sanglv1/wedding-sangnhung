@@ -17,7 +17,9 @@ export function GuestOpenTracker({ endpoint = '/api/guest-open' }: { endpoint?: 
       if (sessionStorage.getItem(flag)) return
       sessionStorage.setItem(flag, '1')
     } catch {}
-    recordGuestOpen(name, endpoint, { id, side }).catch(() => {})
+    const screen = `${window.screen.width}x${window.screen.height}`
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+    recordGuestOpen(name, endpoint, { id, side, lang: navigator.language, tz, screen }).catch(() => {})
   }, [endpoint])
   return null
 }
